@@ -1,11 +1,10 @@
 
 import os
+import requests
 import yfinance as yf
 import pandas as pd
-import requests
-from datetime import datetime
+from datetime import datetime, timezone
 
-# TELEGRAM SETTINGS
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
@@ -15,19 +14,31 @@ MARKETS = {
     "GBP/USD": "GBPUSD=X"
 }
 
+
 def send_telegram(message):
     if not BOT_TOKEN or not CHAT_ID:
-        print("Telegram settings are missing")
-        return
+        raise ValueError("Telegram secrets are missing!")
 
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
 
     response = requests.post(
         url,
-        data={"chat_id": CHAT_ID, "text": message},
+        data={
+            "chat_id": CHAT_ID,
+            "text": message
+        },
         timeout=20
     )
+
     response.raise_for_status()
+
+    result = response.json()
+
+    if not result.get("ok"):
+        raise RuntimeError(f"Telegram error: {result}")
+
+    print("Telegram message sent successfully")
+
 
 def analyze_market(symbol, name):
     try:
@@ -40,14 +51,31 @@ def analyze_market(symbol, name):
             threads=False
         )
 
-        if data.empty or len(data) < 210:
-            print(f"{name}: Not enough data")
-            return
+        if data.empty:
+            return f"{name}: No market data available"
 
         if isinstance(data.columns, pd.MultiIndex):
             data.columns = data.columns.get_level_values(0)
 
-        close = data["Close"].dropna()
+        data = data.loc[:, ~data.columns.duplicated()]
+
+        if len(data) < 210:
+            return f"{name}: Not enough market data"
+
+        close = pd.to_numeric(data["Close"], errors="coerce")
+        high = pd.to_numeric(data["High"], errors="coerce")
+        low = pd.to_numeric(data["Low"], errors="coerce")
+
+        df = pd.DataFrame({
+            "Close": close,
+            "High": high,
+            "Low": low
+        }).dropna()
+
+        if len(df) < 210:
+            return f"{name}: Not enough valid data"
+
+        close = df["Close"]
 
         ema50 = close.ewm(span=50, adjust=False).mean()
         ema200 = close.ewm(span=200, adjust=False).mean()
@@ -66,6 +94,7 @@ def analyze_market(symbol, name):
 
         rs = avg_gain / avg_loss.replace(0, float("nan"))
         rsi = 100 - (100 / (1 + rs))
+        rsi = rsi.fillna(100)
 
         exp12 = close.ewm(span=12, adjust=False).mean()
         exp26 = close.ewm(span=26, adjust=False).mean()
@@ -73,14 +102,12 @@ def analyze_market(symbol, name):
         macd = exp12 - exp26
         signal_line = macd.ewm(span=9, adjust=False).mean()
 
-        high = data["High"]
-        low = data["Low"]
         previous = close.shift(1)
 
         tr = pd.concat([
-            high - low,
-            (high - previous).abs(),
-            (low - previous).abs()
+            df["High"] - df["Low"],
+            (df["High"] - previous).abs(),
+            (df["Low"] - previous).abs()
         ], axis=1).max(axis=1)
 
         atr = tr.ewm(span=14, adjust=False).mean()
@@ -108,10 +135,8 @@ def analyze_market(symbol, name):
             stop_loss = None
             take_profit = None
 
-        print(name, direction, price)
-
         message = (
-            f"AI TRADING SIGNAL\n"
+            f"📊 AI TRADING SIGNAL\n\n"
             f"Market: {name}\n"
             f"Signal: {direction}\n"
             f"Price: {price:.5f}\n"
@@ -127,22 +152,37 @@ def analyze_market(symbol, name):
             )
 
         message += (
-            f"Time: {datetime.utcnow().strftime('%Y-%m-%d %H:%M')} UTC\n"
+            f"\nTime: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')} UTC\n"
             f"Analysis only - confirm before trading."
         )
 
-        def send_telegram(message):
+        print(name, direction, price)
+
+        return message
 
     except Exception as error:
         print(f"{name} ERROR: {error}")
+        return f"⚠️ {name}: Analysis failed\nError: {error}"
+
 
 def main():
     print("AI TRADING SYSTEM STARTED")
 
+    messages = [
+        "🚀 AI TRADING SYSTEM\n"
+        "New hourly analysis started."
+    ]
+
     for name, symbol in MARKETS.items():
-        analyze_market(symbol, name)
+        result = analyze_market(symbol, name)
+        messages.append(result)
+
+    messages.append("✅ Analysis cycle finished.")
+
+    send_telegram("\n\n".join(messages))
 
     print("ANALYSIS FINISHED")
+
 
 if __name__ == "__main__":
     main()
