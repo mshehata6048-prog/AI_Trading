@@ -1,11 +1,10 @@
 
 name: AI Trading Signals
 
-on:
+'on':
   workflow_dispatch:
   schedule:
     - cron: "0 * * * *"
-
 jobs:
   trading:
     runs-on: ubuntu-latest
