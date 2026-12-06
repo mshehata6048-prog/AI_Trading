@@ -5,11 +5,9 @@ import yfinance as yf
 import pandas as pd
 from datetime import datetime, timezone
 
-# TELEGRAM SETTINGS
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
-# MARKETS
 MARKETS = {
     "GOLD": "GC=F",
     "EUR/USD": "EURUSD=X",
@@ -17,37 +15,44 @@ MARKETS = {
 }
 
 
-# SEND TELEGRAM MESSAGE
 def send_telegram(message):
     if not BOT_TOKEN or not CHAT_ID:
         raise ValueError(
-            "Telegram settings are missing. Check GitHub Secrets."
+            "Telegram settings are missing! Check GitHub Secrets."
         )
 
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
 
-    response = requests.post(
-        url,
-        data={
-            "chat_id": CHAT_ID,
-            "text": message
-        },
-        timeout=30
-    )
+    try:
+        response = requests.post(
+            url,
+            json={
+                "chat_id": CHAT_ID,
+                "text": message
+            },
+            timeout=30
+        )
 
-    response.raise_for_status()
+        print("Telegram HTTP Status:", response.status_code)
+        print("Telegram Response:", response.text)
 
-    result = response.json()
+        response.raise_for_status()
 
-    if not result.get("ok"):
-        raise RuntimeError("Telegram rejected the message.")
+        result = response.json()
 
-    print("Telegram message sent successfully")
+        if not result.get("ok"):
+            raise RuntimeError(
+                f"Telegram rejected message: {result}"
+            )
+
+        print("TELEGRAM MESSAGE SENT SUCCESSFULLY")
+
+    except requests.exceptions.RequestException as error:
+        print("TELEGRAM CONNECTION ERROR:", error)
+        raise
 
 
-# ANALYZE MARKET
 def analyze_market(symbol, name):
-
     try:
         data = yf.download(
             symbol,
@@ -77,7 +82,6 @@ def analyze_market(symbol, name):
 
         close = df["Close"]
 
-        # EMA
         ema50 = close.ewm(
             span=50,
             adjust=False
@@ -88,9 +92,7 @@ def analyze_market(symbol, name):
             adjust=False
         ).mean()
 
-        # RSI
         delta = close.diff()
-
         gain = delta.clip(lower=0)
         loss = -delta.clip(upper=0)
 
@@ -107,7 +109,6 @@ def analyze_market(symbol, name):
         rs = avg_gain / avg_loss.replace(0, float("nan"))
         rsi = 100 - (100 / (1 + rs))
 
-        # MACD
         exp12 = close.ewm(
             span=12,
             adjust=False
@@ -125,7 +126,6 @@ def analyze_market(symbol, name):
             adjust=False
         ).mean()
 
-        # ATR
         previous = close.shift(1)
 
         tr = pd.concat(
@@ -142,7 +142,6 @@ def analyze_market(symbol, name):
             adjust=False
         ).mean()
 
-        # LATEST VALUES
         price = float(close.iloc[-1])
         e50 = float(ema50.iloc[-1])
         e200 = float(ema200.iloc[-1])
@@ -151,32 +150,27 @@ def analyze_market(symbol, name):
         s = float(signal_line.iloc[-1])
         a = float(atr.iloc[-1])
 
-        if not all(map(
-            lambda x: pd.notna(x),
-            [price, e50, e200, r, m, s, a]
-        )):
+        if not all(
+            pd.notna(x)
+            for x in [price, e50, e200, r, m, s, a]
+        ):
             raise ValueError("Invalid indicator values")
 
-        # TRADING SIGNAL
         if e50 > e200 and r > 50 and m > s:
-
             direction = "BUY"
             stop_loss = price - (2 * a)
             take_profit = price + (3 * a)
 
         elif e50 < e200 and r < 50 and m < s:
-
             direction = "SELL"
             stop_loss = price + (2 * a)
             take_profit = price - (3 * a)
 
         else:
-
             direction = "WAIT"
             stop_loss = None
             take_profit = None
 
-        # MESSAGE
         message = (
             f"📊 AI TRADING SIGNAL\n\n"
             f"Market: {name}\n"
@@ -190,7 +184,6 @@ def analyze_market(symbol, name):
         )
 
         if direction != "WAIT":
-
             message += (
                 f"Stop Loss: {stop_loss:.5f}\n"
                 f"Take Profit: {take_profit:.5f}\n"
@@ -206,7 +199,6 @@ def analyze_market(symbol, name):
         return message
 
     except Exception as error:
-
         print(f"{name} ERROR: {error}")
 
         return (
@@ -215,25 +207,19 @@ def analyze_market(symbol, name):
         )
 
 
-# MAIN SYSTEM
 def main():
-
     print("AI TRADING SYSTEM STARTED")
 
     messages = [
         "🚀 AI TRADING SYSTEM\n"
-        "Hourly market analysis started.\n"
+        "Hourly market analysis started."
     ]
 
     for name, symbol in MARKETS.items():
-
         result = analyze_market(symbol, name)
-
         messages.append(result)
 
-    messages.append(
-        "\n✅ ANALYSIS CYCLE FINISHED"
-    )
+    messages.append("✅ ANALYSIS CYCLE FINISHED")
 
     final_message = "\n\n".join(messages)
 
@@ -242,6 +228,5 @@ def main():
     print("ANALYSIS FINISHED")
 
 
-# START
 if __name__ == "__main__":
     main()
