@@ -131,7 +131,7 @@ def analyze_market(symbol, name):
             f"Analysis only - confirm before trading."
         )
 
-        send_telegram(message)
+        def send_telegram(message):
 
     except Exception as error:
         print(f"{name} ERROR: {error}")
