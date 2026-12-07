@@ -5,10 +5,16 @@ import yfinance as yf
 import pandas as pd
 from datetime import datetime, timezone
 
-BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
-print("CHAT_ID:", CHAT_ID)
-print("TOKEN EXISTS:", bool(BOT_TOKEN))
+# ==============================
+# TELEGRAM SETTINGS
+# ==============================
+
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+
+# ==============================
+# MARKETS
+# ==============================
 
 MARKETS = {
     "GOLD": "GC=F",
@@ -19,42 +25,33 @@ MARKETS = {
 
 def send_telegram(message):
     if not BOT_TOKEN or not CHAT_ID:
-        raise ValueError(
-            "Telegram settings are missing! Check GitHub Secrets."
-        )
+        raise ValueError("Missing Telegram token or chat ID")
 
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
 
-    try:
-        response = requests.post(
-            url,
-            json={
-                "chat_id": CHAT_ID,
-                "text": message
-            },
-            timeout=30
-        )
+    response = requests.post(
+        url,
+        json={
+            "chat_id": CHAT_ID,
+            "text": message
+        },
+        timeout=20
+    )
 
-        print("Telegram HTTP Status:", response.status_code)
-        print("Telegram Response:", response.text)
+    print("Telegram Response:", response.text)
+    response.raise_for_status()
 
-        response.raise_for_status()
-
-        result = response.json()
-
-        if not result.get("ok"):
-            raise RuntimeError(
-                f"Telegram rejected message: {result}"
-            )
-
-        print("TELEGRAM MESSAGE SENT SUCCESSFULLY")
-
-    except requests.exceptions.RequestException as error:
-        print("TELEGRAM CONNECTION ERROR:", error)
-        raise
+    result = response.json()
+    if not result.get("ok"):
+        raise RuntimeError("Telegram did not accept the message")
 
 
-def analyze_market(symbol, name):
+# ==============================
+# MARKET ANALYSIS
+# ==============================
+
+def analyze_market(name, symbol):
+
     try:
         data = yf.download(
             symbol,
@@ -65,169 +62,158 @@ def analyze_market(symbol, name):
             threads=False
         )
 
-        if data.empty:
-            raise ValueError("No market data available")
+        if data.empty or len(data) < 210:
+            return f"{name}: Not enough market data"
 
         if isinstance(data.columns, pd.MultiIndex):
             data.columns = data.columns.get_level_values(0)
 
         data = data.loc[:, ~data.columns.duplicated()]
 
+        close = pd.to_numeric(data["Close"], errors="coerce")
+        high = pd.to_numeric(data["High"], errors="coerce")
+        low = pd.to_numeric(data["Low"], errors="coerce")
+
         df = pd.DataFrame({
-            "Close": pd.to_numeric(data["Close"], errors="coerce"),
-            "High": pd.to_numeric(data["High"], errors="coerce"),
-            "Low": pd.to_numeric(data["Low"], errors="coerce")
+            "Close": close,
+            "High": high,
+            "Low": low
         }).dropna()
 
-        if len(df) < 210:
-            raise ValueError("Not enough market data")
+        df["EMA50"] = df["Close"].ewm(span=50, adjust=False).mean()
+        df["EMA200"] = df["Close"].ewm(span=200, adjust=False).mean()
 
-        close = df["Close"]
-
-        ema50 = close.ewm(
-            span=50,
-            adjust=False
-        ).mean()
-
-        ema200 = close.ewm(
-            span=200,
-            adjust=False
-        ).mean()
-
-        delta = close.diff()
+        delta = df["Close"].diff()
         gain = delta.clip(lower=0)
         loss = -delta.clip(upper=0)
 
-        avg_gain = gain.ewm(
-            alpha=1/14,
-            adjust=False
-        ).mean()
-
-        avg_loss = loss.ewm(
-            alpha=1/14,
-            adjust=False
-        ).mean()
+        avg_gain = gain.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
+        avg_loss = loss.ewm(alpha=1/14, min_periods=14, adjust=False).mean()
 
         rs = avg_gain / avg_loss.replace(0, float("nan"))
-        rsi = 100 - (100 / (1 + rs))
+        df["RSI"] = 100 - (100 / (1 + rs))
 
-        exp12 = close.ewm(
-            span=12,
-            adjust=False
+        ema12 = df["Close"].ewm(span=12, adjust=False).mean()
+        ema26 = df["Close"].ewm(span=26, adjust=False).mean()
+
+        df["MACD"] = ema12 - ema26
+        df["MACD_SIGNAL"] = df["MACD"].ewm(
+            span=9, adjust=False
         ).mean()
 
-        exp26 = close.ewm(
-            span=26,
-            adjust=False
-        ).mean()
+        previous_close = df["Close"].shift(1)
 
-        macd = exp12 - exp26
+        tr = pd.concat([
+            df["High"] - df["Low"],
+            (df["High"] - previous_close).abs(),
+            (df["Low"] - previous_close).abs()
+        ], axis=1).max(axis=1)
 
-        signal_line = macd.ewm(
-            span=9,
-            adjust=False
-        ).mean()
+        df["ATR"] = tr.rolling(14).mean()
 
-        previous = close.shift(1)
+        last = df.iloc[-1]
 
-        tr = pd.concat(
-            [
-                df["High"] - df["Low"],
-                (df["High"] - previous).abs(),
-                (df["Low"] - previous).abs()
-            ],
-            axis=1
-        ).max(axis=1)
+        price = float(last["Close"])
+        ema50 = float(last["EMA50"])
+        ema200 = float(last["EMA200"])
+        rsi = float(last["RSI"])
+        macd = float(last["MACD"])
+        macd_signal = float(last["MACD_SIGNAL"])
+        atr = float(last["ATR"])
 
-        atr = tr.ewm(
-            span=14,
-            adjust=False
-        ).mean()
+        buy_points = 0
+        sell_points = 0
 
-        price = float(close.iloc[-1])
-        e50 = float(ema50.iloc[-1])
-        e200 = float(ema200.iloc[-1])
-        r = float(rsi.iloc[-1])
-        m = float(macd.iloc[-1])
-        s = float(signal_line.iloc[-1])
-        a = float(atr.iloc[-1])
+        if price > ema50:
+            buy_points += 1
+        else:
+            sell_points += 1
 
-        if not all(
-            pd.notna(x)
-            for x in [price, e50, e200, r, m, s, a]
-        ):
-            raise ValueError("Invalid indicator values")
+        if ema50 > ema200:
+            buy_points += 1
+        else:
+            sell_points += 1
 
-        if e50 > e200 and r > 50 and m > s:
-            direction = "BUY"
-            stop_loss = price - (2 * a)
-            take_profit = price + (3 * a)
+        if macd > macd_signal:
+            buy_points += 1
+        else:
+            sell_points += 1
 
-        elif e50 < e200 and r < 50 and m < s:
-            direction = "SELL"
-            stop_loss = price + (2 * a)
-            take_profit = price - (3 * a)
+        if rsi > 50:
+            buy_points += 1
+        elif rsi < 50:
+            sell_points += 1
+
+        if buy_points >= 3:
+            signal = "BUY"
+            stop_loss = price - (2 * atr)
+            take_profit = price + (3 * atr)
+
+        elif sell_points >= 3:
+            signal = "SELL"
+            stop_loss = price + (2 * atr)
+            take_profit = price - (3 * atr)
 
         else:
-            direction = "WAIT"
+            signal = "WAIT"
             stop_loss = None
             take_profit = None
 
-        message = (
-            f"📊 AI TRADING SIGNAL\n\n"
-            f"Market: {name}\n"
-            f"Signal: {direction}\n"
+        report = (
+            f"📊 {name}\n"
+            f"Signal: {signal}\n"
             f"Price: {price:.5f}\n"
-            f"RSI: {r:.2f}\n"
-            f"EMA 50: {e50:.5f}\n"
-            f"EMA 200: {e200:.5f}\n"
-            f"MACD: {m:.5f}\n"
-            f"ATR: {a:.5f}\n"
+            f"RSI: {rsi:.2f}\n"
+            f"EMA 50: {ema50:.5f}\n"
+            f"EMA 200: {ema200:.5f}\n"
+            f"MACD: {macd:.5f}\n"
+            f"ATR: {atr:.5f}\n"
         )
 
-        if direction != "WAIT":
-            message += (
+        if stop_loss is not None:
+            report += (
                 f"Stop Loss: {stop_loss:.5f}\n"
                 f"Take Profit: {take_profit:.5f}\n"
             )
 
-        message += (
-            f"\nTime: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M')} UTC\n"
-            f"Analysis only - confirm before trading."
+        report += (
+            f"Buy points: {buy_points}/4\n"
+            f"Sell points: {sell_points}/4\n"
         )
 
-        print(f"{name}: {direction}")
-
-        return message
+        return report
 
     except Exception as error:
-        print(f"{name} ERROR: {error}")
+        print(f"Analysis error for {name}: {error}")
+        return f"⚠️ {name}: Analysis failed - {error}"
 
-        return (
-            f"⚠️ {name}\n"
-            f"Analysis failed: {error}"
-        )
 
+# ==============================
+# MAIN
+# ==============================
 
 def main():
+
     print("AI TRADING SYSTEM STARTED")
 
-    messages = [
-        "🚀 AI TRADING SYSTEM\n"
-        "Hourly market analysis started."
+    reports = [
+        "🤖 AI TRADING SIGNALS",
+        f"Date: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
+        ""
     ]
 
     for name, symbol in MARKETS.items():
-        result = analyze_market(symbol, name)
-        messages.append(result)
+        print(f"Analyzing {name}...")
+        reports.append(analyze_market(name, symbol))
+        reports.append("--------------------")
 
-    messages.append("✅ ANALYSIS CYCLE FINISHED")
+    message = "\n".join(reports)
 
-    final_message = "\n\n".join(messages)
+    print(message)
 
-    send_telegram(final_message)
+    send_telegram(message)
 
-    print("ANALYSIS FINISHED")
+    print("Telegram message sent successfully")
 
 
 if __name__ == "__main__":
